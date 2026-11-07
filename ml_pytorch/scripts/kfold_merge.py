@@ -32,8 +32,12 @@ from omegaconf import OmegaConf
 
 from ml_pytorch.utils.lumitext import get_lumitext
 from ml_pytorch.utils.onnx_tools import (
+    MERGE_METHODS,
     build_kfold_models,
     build_multiclass_morphing_models,
+    combine_numpy,
+    multiclass_weight_numpy,
+    ratio_of_outputs_numpy,
     save_onnx_model,
 )
 
@@ -47,7 +51,7 @@ logger = logging.getLogger(__name__)
 #   morphing_ttbar_subtracted : 4-node multiclass morphing weight with the
 #                               ttbar subtraction (alpha)
 # and combination of the folds:
-#   average   : average over the folds (input args_0)
+#   average   : mean or median (merge) over the folds (input args_0)
 #   all_folds : the output of every fold separately, not averaged (outputs
 #               <name>_fold_<k>)
 #   event_fold: the output of the fold event % k_folds (inputs args_0, event)
@@ -325,35 +329,24 @@ def run_onnx_all(model_file, inputs):
 
 
 def ratio_of_outputs(out):
-    if out.shape[1] == 1:
-        return (out / (1 - out)).flatten()
-    return out[:, 1] / out[:, 0]
+    return ratio_of_outputs_numpy(out).flatten()
 
 
-def morphing_weights(fold_out, event, k_folds, alpha, alpha_den):
+def morphing_weights(fold_out, event, k_folds, alpha, alpha_den, merge="mean"):
     """Morphing weights of the 4-node fold outputs computed with numpy, as
-    build_multiclass_morphing_models does in ONNX."""
-    from ml_pytorch.utils.onnx_tools import RATIO_DEN_EPS
-
-    nums = [o[:, 0] - alpha * o[:, 2] for o in fold_out]
-    dens = [o[:, 1] - alpha_den * o[:, 3] for o in fold_out]
-    avg_num = np.maximum(np.mean(nums, axis=0), 0)
-    avg_den = np.mean(dens, axis=0)
-    if alpha_den:
-        avg_den = np.maximum(avg_den, 0)
-    fold_w = [
-        (np.maximum(n, 0) if alpha else n)
-        / ((np.maximum(d, 0) if alpha_den else d) + RATIO_DEN_EPS)
-        for n, d in zip(nums, dens)
-    ]
+    build_multiclass_morphing_models does in ONNX: the weight of every fold
+    first, then their mean or median."""
+    fold_w = [multiclass_weight_numpy(o, alpha, alpha_den) for o in fold_out]
     return {
-        "average_morphing": avg_num / (avg_den + RATIO_DEN_EPS),
+        "average_morphing": combine_numpy(fold_w, merge),
         "all_folds_morphing": fold_w,
         "event_morphing": np.choose(event % k_folds, fold_w),
     }
 
 
-def check_kfold_models(fold_files, kfold_files, n_features, k_folds, morphing=None):
+def check_kfold_models(
+    fold_files, kfold_files, n_features, k_folds, morphing=None, merge="mean"
+):
     """Compare the combined models with the per-fold models on random inputs."""
     rng = np.random.default_rng(0)
     x = rng.normal(size=(100, n_features)).astype(np.float32)
@@ -364,15 +357,17 @@ def check_kfold_models(fold_files, kfold_files, n_features, k_folds, morphing=No
     selected = np.choose(event % k_folds, [o.T for o in fold_out]).T
 
     expected = {
-        "average": np.mean(fold_out, axis=0),
+        "average": combine_numpy(fold_out, merge),
         "all_folds": fold_out,
         "event": selected,
     }
     if morphing is not None:
-        expected.update(morphing_weights(fold_out, event, k_folds, *morphing))
+        expected.update(
+            morphing_weights(fold_out, event, k_folds, *morphing, merge=merge)
+        )
     if "average_ratio" in kfold_files or "event_ratio" in kfold_files:
         fold_ratios = [ratio_of_outputs(o) for o in fold_out]
-        expected["average_ratio"] = np.mean(fold_ratios, axis=0)
+        expected["average_ratio"] = combine_numpy(fold_ratios, merge)
         expected["event_ratio"] = np.choose(event % k_folds, fold_ratios)
         expected["all_folds_ratio"] = fold_ratios
 
@@ -402,13 +397,21 @@ def check_kfold_models(fold_files, kfold_files, n_features, k_folds, morphing=No
 
 
 def merge_onnx(
-    fold_dirs, out_dir, ratio, event_split, kfold_onnx="average", alpha=None, alpha_den=0.0
+    fold_dirs,
+    out_dir,
+    ratio,
+    event_split,
+    kfold_onnx="average",
+    alpha=None,
+    alpha_den=0.0,
+    merge="mean",
 ):
     """Copy the best model of each fold and build the combined models.
     Returns their files and the key of the one chosen with kfold_onnx (the
     model to use, recorded in the summary). With ``alpha`` (4-node multiclass
     morphing models) it is the morphing weight with the ttbar subtraction (see
-    build_multiclass_morphing_models)."""
+    build_multiclass_morphing_models). ``merge`` (mean or median) is how the
+    folds are combined in the average models."""
     folds_dir = f"{out_dir}/folds"
     os.makedirs(folds_dir, exist_ok=True)
     fold_files = []
@@ -437,14 +440,20 @@ def merge_onnx(
             )
         ratio = False
 
+    logger.info(f"Combining the folds with their {merge}")
     combined = build_kfold_models(
-        onnx_models, n_features, ratio=ratio, event_split=event_split
+        onnx_models, n_features, ratio=ratio, event_split=event_split, merge=merge
     )
     if morphing:
         logger.info(f"Multiclass morphing with alpha {alpha}, alpha_den {alpha_den}")
         combined.update(
             build_multiclass_morphing_models(
-                onnx_models, n_features, alpha, alpha_den, event_split=event_split
+                onnx_models,
+                n_features,
+                alpha,
+                alpha_den,
+                event_split=event_split,
+                merge=merge,
             )
         )
     kfold_files = {}
@@ -457,6 +466,7 @@ def merge_onnx(
         n_features,
         len(fold_dirs),
         morphing=(alpha, alpha_den) if morphing else None,
+        merge=merge,
     )
 
     final_key = final_onnx_key(kfold_onnx, ratio, morphing)
@@ -475,6 +485,20 @@ def merge_kfold(main_dir, cfg, ratio=None, plots=True, save_numpy=False):
     event_split = cfg.kfold_split == "event"
     if cfg.kfold_onnx == "event" and not event_split:
         raise ValueError("kfold_onnx: event needs kfold_split: event")
+    merge = cfg.get("merge", "mean") or "mean"
+    if merge not in MERGE_METHODS:
+        raise ValueError(f"merge must be one of {MERGE_METHODS}, got {merge}")
+    if cfg.onnx and cfg.get("morphing_alpha", None) is not None:
+        from ml_pytorch.scripts.compute_alpha import check_alpha
+
+        # the ttbar ratios must be exactly those of the training data (checked
+        # before the long out-of-fold evaluation)
+        check_alpha(
+            cfg,
+            float(cfg.morphing_alpha),
+            float(cfg.get("morphing_alpha_den", 0.0) or 0.0),
+            log=logger.info,
+        )
 
     fold_dirs = get_fold_dirs(main_dir, k_folds)
     kfold_dir = f"{main_dir}/kfold"
@@ -518,9 +542,11 @@ def merge_kfold(main_dir, cfg, ratio=None, plots=True, save_numpy=False):
             cfg.kfold_onnx,
             alpha=alpha,
             alpha_den=cfg.get("morphing_alpha_den", 0.0) or 0.0,
+            merge=merge,
         )
         for key, f in kfold_files.items():
             logger.info(f"K-fold ONNX model ({key}): {f}")
+        summary["merge"] = merge
         if alpha is not None:
             summary["morphing_alpha"] = float(alpha)
             summary["morphing_alpha_den"] = float(cfg.get("morphing_alpha_den", 0.0) or 0.0)
@@ -586,6 +612,12 @@ def main():
         help="Multiclass morphing: alpha of the denominator region (default 0.0: no ttbar subtraction in the denominator)",
     )
     parser.add_argument(
+        "--merge",
+        default=None,
+        choices=list(MERGE_METHODS),
+        help="How the folds are combined in the average models (overrides the merge of the config): mean or median",
+    )
+    parser.add_argument(
         "--kfold-cache",
         default=None,
         help="K-fold cache with the events (default: the one of the training if it still exists, otherwise the events are loaded again into a temporary directory)",
@@ -636,6 +668,8 @@ def main():
         cfg.morphing_alpha = args.alpha
     if args.alpha_den is not None:
         cfg.morphing_alpha_den = args.alpha_den
+    if args.merge is not None:
+        cfg.merge = args.merge
     merge_kfold(
         main_dir, cfg, ratio=args.ratio, plots=not args.no_plots, save_numpy=args.save_numpy
     )

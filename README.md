@@ -173,6 +173,8 @@ A ready-to-edit multi-class example is provided at `configs/hh4b_sig_bkg_classif
 | `gpus` | comma-separated GPU indices, or unset for CPU |
 | `seed` | seed of all the randomness (python, numpy and torch, also on GPU): event shuffling, splits, folds, oversampling, weight initialisation and dropout. Resumed trainings (`--load-model`) continue exactly as uninterrupted ones, since the checkpoints store the random generator, scheduler and early-stopper states. Bitwise identical on CPU; on GPU also needs `deterministic` |
 | `k_folds`, `fold`, `kfold_split`, `kfold_event_column`, `kfold_onnx`, `onnx_ratio`, `kfold_cache` | k-fold training, see [K-fold training](#k-fold-training) |
+| `merge` | `mean` (default) or `median`: how the models (folds, or the trainings combined by `ml_onnx`) are combined, event by event. For the reweighting the ratio/morphing weight of every model is computed first and then combined |
+| `morphing_alpha`, `morphing_alpha_den` | multiclass morphing only: ttbar ratio `N_ttbar / N_data` of the numerator and denominator regions (from `ml_alpha`: full value or the 4-decimal value of its table), see [Boosted HH4b: multiclass background morphing](#boosted-hh4b-multiclass-background-morphing) |
 | `deterministic` | use only deterministic algorithms, so that trainings with the same seed are identical also on GPU (slower) |
 | `pad_value` | value marking padded entries (missing objects); must match the PocketCoffea fill value. Used to pad the missing objects and the `None` values of the inputs when loading the dataset, to not count padded objects when creating a missing `<collection>_N` from parquet files and, in `MaskedBatchNorm1d`, to exclude padded entries from the normalisation statistics |
 | `pad_fill_value` | `MaskedBatchNorm1d` only: value assigned to padded entries at the output of the layer, or `"learn"` for a learnable per-feature value. The real values there are standardised and then scaled/shifted by the learnable weight and bias, so 0 corresponds to the mean of the real values only at initialisation; a fixed value does not follow the learned scale/shift |
@@ -362,6 +364,7 @@ k_folds: 5
 kfold_split: random          # or: event
 kfold_event_column: event    # used with kfold_split: event
 onnx_ratio: False            # also build the average-of-ratios ONNX (reweighting)
+merge: mean                  # combine the folds with their mean or median
 kfold_onnx: average          # final ONNX model: average | event (see Outputs)
 train_fraction: 0.8          # the non-test events are split into training and
 val_fraction: 0.2            # validation with the ratio train : val
@@ -502,7 +505,7 @@ Notes:
 
   | combination | inputs | outputs |
   | --- | --- | --- |
-  | `average` | `args_0`, the input variables `(N, n_features)` float32 | the average over the folds (`avg_score` or `avg_w`); for the morphing, the numerators and denominators are averaged before the relu and the division, as `ml_onnx -ar -mc` does. Use it for events that were not used in the training |
+  | `average` | `args_0`, the input variables `(N, n_features)` float32 | the mean or median (`merge`) over the folds (`avg_score` or `avg_w`); for the ratio and the morphing, the weight of every fold (with its own relu and division) is computed first and the weights are then combined, as `ml_onnx` does. The file name keeps `average` also for the median. Use it for events that were not used in the training |
   | `all_folds` | `args_0` | the output of every fold separately, not averaged (`score_fold_<k>` or `w_fold_<k>`) |
   | `event_fold` | `args_0` and `event`, the event number `(N,)` int64 | the output of the fold `event % K`, the model that was **not** trained on the event. Use it for the events that were used in the training (e.g. the training regions); only with `kfold_split: event` |
 
@@ -530,12 +533,14 @@ Optional:
   -p, --nodes INT         Number of parallel Slurm nodes/array jobs (default: 1)
   -s, --init-seed INT     Starting random seed (default: 0)
   --ratio                 Average-ratio ONNX aggregation (ml_onnx -ar), e.g. for bkg reweighting
+  --merge mean|median     Combine the trainings/folds with their mean or median (default: merge of the config)
   -k, --k-folds INT       K-fold training: one training per fold (same seed), in OUTDIR/fold_<k>,
                           merged with ml_kfold_merge (see K-fold training); the events are
                           loaded once in OUTDIR/kfold_cache and shared by the folds
   --no-kfold-cache        K-fold: every fold loads the events itself
   --prepare-job           K-fold in several jobs: CPU prepare job, array of GPU fold jobs
                           (--folds-per-job folds each), CPU merge job, chained
+  --max-jobs INT          at most INT fold jobs (array tasks) running at the same time
   --prepare-only / --folds LIST / --merge-only
                           the same steps submitted one at a time (see "K-fold in several jobs")
   --cache-dir DIR         shared k-fold cache (default OUTDIR/kfold_cache_shared), --keep-cache
@@ -598,8 +603,7 @@ The models are small DNNs, so the training is limited by the data loading and th
 - `tf32: True` (default) speeds up the matrix multiplications on Ampere or newer GPUs.
 - Multiple GPUs: one GPU is enough to saturate a single small training, and `--gpus 0,1` (DataParallel) is usually *slower*. Use the GPUs to run several trainings (seeds) at the same time with `run_training.sh --gpus-per-node`. Several trainings can also share one GPU.
 - K-fold with large datasets: every fold is a separate process that loads all the events into RAM. The number of folds that can run at the same time on a node is usually limited by its RAM, not by its GPUs. With the k-fold cache (the default in `run_training.sh`) the events are loaded once and shared, so all the folds can run on one node. For example, `-k 20 -g 8 --cpus 40 --mem-per-cpu 6000` runs 20 folds on one 8-GPU node; see `configs/hh4b_bkg_reweighting/DNN_12_01_03_*_kfold20.yml`. Measure the memory with `sacct -j <job id> --format=MaxRSS`.
-- After all trainings finish, the best ONNX model from each run is copied to `best_models/` and `ml_onnx` is called to aggregate them. With `--ratio` the `-ar` flag is passed (average ratio, used for background reweighting); without it, a plain aggregation is performed.
-- The input variable name is read automatically from the training config YAML (`input_variables` field).
+- After all trainings finish, the best ONNX model from each run is copied to `best_models/` and `ml_onnx --config <config>` is called to combine them. The input variables, `onnx_ratio`, `morphing_alpha(_den)` and `merge` are read from the config; `--ratio`, `--merge` and `--alpha` override them. Without ratio, the outputs of the models are combined; with `onnx_ratio`/`--ratio` their ratios (binary reweighting); with `morphing_alpha` the multiclass morphing weights.
 - If `jobs/comet_token.key` exists, Comet ML logging is enabled automatically (see [COMET integration](#comet-integration)).
 
 ### Legacy per-use-case scripts
@@ -615,7 +619,7 @@ sbatch run_20_trainings_in_4_parallel.sh <config_file> <output_folder>
 # when this has finished, you can merge the results with:
 cd <output_folder>
 ml_onnx -i best_models -o best_models -ar --config <config_file>
-# or with explicit variable name (backward compatible):
+# or with explicit variable name:
 ml_onnx -i best_models -o best_models -ar -v bkg_morphing_dnn_DeltaProb_input_variables
 
 # For sig_bkg_reweighting
@@ -738,8 +742,25 @@ region B for the mass direction.
 `data_dirs`; the numerator and denominator are the regions of the classes with `lbl` 0 and 1. It prints the table
 and the two alphas, and `--json <file>` saves them.
 
+**In the config.** Put the value of `ml_alpha` in the training config, either the full value or the one of the
+table rounded to 4 decimals (e.g. `0.1061`), with the way the models are combined:
+
+```yaml
+morphing_alpha: 0.10612614496381023   # region C
+morphing_alpha_den: 0.0               # no ttbar subtraction in the denominator
+merge: mean                           # or median
+```
+
+`ml_onnx --config` and the k-fold merge then build the morphing weight automatically. As a failsafe, they recompute
+the ttbar ratios from the first `data_dirs` of the config and stop if `morphing_alpha` (and a non-zero
+`morphing_alpha_den`) is neither **exactly** the value of the training data nor exactly its 4-decimal value of the
+table. They also stop if the directory does not
+exist, has no DATA/TT coffea outputs, or lacks the numerator or denominator region. Only without `data_dirs` the
+check is skipped; `ml_onnx --skip-alpha-check` switches it off. The ttbar ratio is only used for the 4-node
+multiclass morphing, never for the binary reweighting.
+
 **Automatically with `run_training.sh`.** With `--alpha`, the post-processing computes alpha with `ml_alpha` (saved
-in `<outdir>/alpha.json`) and passes it to the conversion:
+in `<outdir>/alpha.json`) and passes it to the conversion, instead of the value of the config:
 * `ml_onnx -ar -mc -al <alpha> -ald <alpha_den>` for the trainings with several seeds;
 * `ml_kfold_merge --alpha <alpha> --alpha-den <alpha_den>` with `--k-folds`. The final model,
   `kfold_onnx/kfold_morphing_ttbar_subtracted_average.onnx`, is then the morphing weight averaged over the folds.
@@ -754,31 +775,33 @@ computed alpha of the denominator region is used.
 
 ### Merge the 20 models with the ttbar subtraction
 
-Run `ml_onnx` in multiclass mode inside the `best_models` folder of the training output:
+`run_training.sh` does this automatically. By hand, with the settings of the config:
 
 ```bash
-cd <output_folder>/best_models
-ml_onnx -i ./ -o ./ -ar -v <input_variables> -mc -al <alpha_num> -ald <alpha_den>
-
-# e.g.
-ml_onnx -i ./ -o ./ -ar -v bkg_morphing_dnn_boosted_bdt_inputs_50GeV -mc -al 0.1078 -ald 0.0
+ml_onnx -i <output_folder>/best_models -c <config_file>
+# or explicitly
+ml_onnx -i <output_folder>/best_models -c <config_file> -mc -al <alpha_num> -ald <alpha_den> --merge median
 ```
 
 | Option | Meaning |
 | --- | --- |
-| `-ar` | average the ratios of the outputs of all the models in the folder |
-| `-v` | input-variables module used for the training (or `--config <config_file>` to read it from the config) |
-| `-mc` | 4-node multiclass model, in the class order above |
-| `-al` | alpha of the numerator region |
+| `-c` | training config: `input_variables`, `morphing_alpha`, `morphing_alpha_den`, `merge`, `onnx_ratio`, `data_dirs` |
+| `-v` | input-variables module, instead of the one of the config (one of the two is required, no default) |
+| `-ar` | combine the ratios of the outputs (implied by the multiclass morphing) |
+| `-mc` | 4-node multiclass model, in the class order above (implied by `morphing_alpha`) |
+| `-al` | alpha of the numerator region (config: `morphing_alpha`) |
 | `-ald` | alpha of the denominator region; `0.0` switches off the ttbar subtraction in the denominator |
+| `--merge` | `mean` or `median` of the weights of the models (config: `merge`) |
 
 The morphing weight of each model is
 
 $$w = \frac{\mathrm{relu}(r_0 - \alpha\, r_2)}{\mathrm{relu}(r_1 - \alpha_\mathrm{den}\, r_3)},$$
 
 i.e. the ttbar-subtracted data in the numerator region over the (ttbar-subtracted) data in the denominator region,
-and the weights of all the models are averaged. The result is saved as `best_models/average_model_from_onnx.onnx`,
-which is the `bkg_morphing_dnn` model to use in PocketCoffea.
+computed for every model first; the weights are then combined with their mean or median (`merge`). The result is
+saved as `best_models/average_model_from_onnx.onnx` (also for the median), which is the `bkg_morphing_dnn` model to
+use in PocketCoffea; `best_models/all_ratios_model_onnx.onnx` has the weight of every model. Both are checked against
+the input models on random inputs.
 
 ## Boosted HH4b: signal-vs-background classifier
 

@@ -139,17 +139,26 @@ onnx_ratio: False
 #            never seen in the training can be evaluated with any fold.
 #            Needs kfold_split: event.
 kfold_onnx: average
-# K-fold, 4-node multiclass morphing (classes data num., data den., ttbar
-# num., ttbar den., see the README): ttbar fraction alpha = N_ttbar / N_data of
-# the numerator region and of the denominator region (computed by ml_alpha,
-# or automatically by jobs/run_training.sh --alpha). If morphing_alpha is set,
-# the final k-fold ONNX model is the morphing weight
+# 4-node multiclass morphing (classes data num., data den., ttbar num., ttbar
+# den., see the README), for the k-fold merge and for ml_onnx: ttbar ratio
+# alpha = N_ttbar / N_data of the numerator region (morphing_alpha) and of the
+# denominator region (morphing_alpha_den), computed by ml_alpha. If
+# morphing_alpha is set, the final ONNX model is the morphing weight
 #   w = relu(r_0 - alpha * r_2) / relu(r_1 - alpha_den * r_3)
-# (averaged over the folds as ml_onnx -ar -mc does, or of the fold of the
-# event with kfold_onnx: event). morphing_alpha_den 0.0 switches off the ttbar
-# subtraction in the denominator.
+# computed for every model (training or fold) and then combined with merge
+# (or of the fold of the event with kfold_onnx: event). morphing_alpha 0.0
+# gives the morphing without ttbar subtraction, morphing_alpha_den 0.0
+# switches off the ttbar subtraction in the denominator. jobs/run_training.sh
+# --alpha computes them with ml_alpha instead and overrides these values.
 morphing_alpha: null
 morphing_alpha_den: 0.0
+# How the models are combined into the final ONNX model, event by event: the
+# mean or the median of their outputs (of their ratios / morphing weights for
+# the reweighting, each computed for every model first). Used by the k-fold
+# merge (kfold_<type>_average.onnx) and by ml_onnx for several trainings
+# (average_model_from_onnx.onnx; the file names keep "average" also for the
+# median).
+merge: mean
 # Directory of the k-fold cache. If set, the events are loaded, shuffled and
 # assigned to the folds only once (ml_train --kfold-prepare, done
 # automatically when training all the folds with ml_train or

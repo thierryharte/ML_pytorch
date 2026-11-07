@@ -22,6 +22,8 @@
 #   -p, --nodes INT         Number of parallel Slurm nodes/array jobs (default: 1)
 #   -s, --init-seed INT     Starting random seed (default: 0)
 #   --ratio                 Use average-ratio ONNX aggregation (ml_onnx -ar)
+#   --merge mean|median     Combine the models with their mean or median
+#                           (default: merge of the config, else mean)
 #   -k, --k-folds INT       K-fold training: train the K folds (one job each,
 #                           same seed) and merge them with ml_kfold_merge
 #   --no-kfold-cache        K-fold: every fold loads the events itself, instead
@@ -30,7 +32,8 @@
 #                           trainings and of the k-fold merge
 #   --alpha                 Boosted multiclass morphing: compute the ttbar
 #                           fraction alpha with ml_alpha and use it in the ONNX
-#                           conversion (ttbar subtraction)
+#                           conversion (ttbar subtraction), instead of the
+#                           morphing_alpha of the config
 #   --alpha-den-computed    Use also the computed alpha of the denominator
 #                           region (default: alpha_den 0.0)
 #   --load-last             Resume from latest checkpoint instead of restarting
@@ -50,6 +53,8 @@
 #                           with --folds-per-job folds each, and the CPU merge
 #                           job, chained with dependencies
 #   --folds-per-job INT     Folds per GPU job with --prepare-job (default: 1)
+#   --max-jobs INT          At most INT fold jobs (array tasks) running at the
+#                           same time, to not take all the GPUs (default: no limit)
 #   --prepare-only          Submit only the CPU prepare job
 #   --folds LIST            Submit one GPU job training only these folds (e.g.
 #                           0-4 or 5,7,9) from the shared cache
@@ -85,6 +90,7 @@ N_TRAININGS=1
 NODES=1
 INIT_SEED=0
 RATIO=false
+MERGE=""
 K_FOLDS=0
 KFOLD_CACHE=true
 ALPHA=false
@@ -105,6 +111,7 @@ PREPARE_ONLY=false
 MERGE_ONLY=false
 FOLDS=""
 FOLDS_PER_JOB=1
+MAX_JOBS=""
 SHARED_CACHE_DIR=""
 KEEP_CACHE=false
 CPU_PARTITION="standard"
@@ -137,6 +144,8 @@ Optional:
   -p, --nodes INT         Number of parallel Slurm nodes/array jobs (default: 1)
   -s, --init-seed INT     Starting random seed (default: 0)
   --ratio                 Average-ratio ONNX aggregation (ml_onnx -ar)
+  --merge mean|median     Combine the models (trainings or folds) with their
+                          mean or median (default: merge of the config, else mean)
   -k, --k-folds INT       K-fold training: train the K folds in parallel (same
                           seed, outputs in OUTDIR/fold_<k>) and merge them with
                           ml_kfold_merge (not combinable with -n > 1). The
@@ -170,6 +179,8 @@ a CPU job merges them):
                           CPU merge job, chained with dependencies. The array
                           tasks start one by one when their GPUs are free
   --folds-per-job INT     Folds per GPU job with --prepare-job (default: 1)
+  --max-jobs INT          At most INT fold jobs (array tasks) running at the
+                          same time, to not take all the GPUs (default: no limit)
   --prepare-only          Submit only the CPU prepare job
   --folds LIST            Submit one GPU job training only these folds (e.g.
                           0-4 or 5,7,9) from the shared cache; repeat it for
@@ -259,6 +270,7 @@ while [[ $# -gt 0 ]]; do
         -p|--nodes)        NODES="$2"; shift 2 ;;
         -s|--init-seed)    INIT_SEED="$2"; shift 2 ;;
         --ratio)           RATIO=true; shift ;;
+        --merge)           MERGE="$2"; shift 2 ;;
         -k|--k-folds)      K_FOLDS="$2"; shift 2 ;;
         --no-kfold-cache)  KFOLD_CACHE=false; shift ;;
         --alpha)           ALPHA=true; shift ;;
@@ -272,6 +284,7 @@ while [[ $# -gt 0 ]]; do
         --no-slurm)        NO_SLURM=true; shift ;;
         --prepare-job)     SPLIT_JOBS=true; shift ;;
         --folds-per-job)   FOLDS_PER_JOB="$2"; shift 2 ;;
+        --max-jobs)        MAX_JOBS="$2"; shift 2 ;;
         --prepare-only)    PREPARE_ONLY=true; shift ;;
         --folds)           FOLDS="$2"; shift 2 ;;
         --merge-only)      MERGE_ONLY=true; shift ;;
@@ -304,6 +317,13 @@ fi
 
 if [[ ! -f "$CONFIG_FILE" ]]; then
     echo "Error: config file not found: $CONFIG_FILE"
+    exit 1
+fi
+# absolute path: the post-processing runs ml_onnx from OUT_DIR
+CONFIG_FILE="$(realpath "$CONFIG_FILE")"
+
+if [[ -n "$MERGE" && "$MERGE" != mean && "$MERGE" != median ]]; then
+    echo "Error: --merge must be mean or median, got ${MERGE}"
     exit 1
 fi
 
@@ -432,12 +452,14 @@ build_submit_args() {
         --mode "$target_mode"
     )
     [[ "$RATIO"     == true ]] && args+=(--ratio)
+    [[ -n "$MERGE" ]] && args+=(--merge "$MERGE")
     [[ "$LOAD_LAST" == true ]] && args+=(--load-last)
     [[ "$KFOLD_CACHE" != true ]] && args+=(--no-kfold-cache)
     [[ "$ALPHA" == true ]] && args+=(--alpha)
     [[ "$SAVE_ROC" == true ]] && args+=(--save-roc)
     [[ "$ALPHA_DEN_COMPUTED" == true ]] && args+=(--alpha-den-computed)
     args+=(--folds-per-job "$FOLDS_PER_JOB" --cache-dir "$SHARED_CACHE_DIR")
+    [[ -n "$MAX_JOBS" ]] && args+=(--max-jobs "$MAX_JOBS")
     [[ "$KEEP_CACHE" == true ]] && args+=(--keep-cache)
     [[ -n "$FOLDS" ]] && args+=(--folds "$FOLDS")
     args+=(--slots-per-gpu "$SLOTS_PER_GPU")
@@ -504,7 +526,7 @@ if [[ -z "${SLURM_JOB_ID:-}" && "$NO_SLURM" != true ]]; then
         local output="${SLURM_LOG_DIR}/slurm-%j.out"
         [[ -z "$n_array_tasks" && -z "$FOLDS" ]] && n_array_tasks="$N_FOLD_JOBS"
         if [[ -n "$n_array_tasks" ]]; then
-            array_args=(--array="0-$(( n_array_tasks - 1 ))")
+            array_args=(--array="0-$(( n_array_tasks - 1 ))${MAX_JOBS:+%${MAX_JOBS}}")
             output="${SLURM_LOG_DIR}/slurm-%A_%a.out"
         fi
         sbatch --parsable \
@@ -615,7 +637,7 @@ if [[ -z "${SLURM_JOB_ID:-}" && "$NO_SLURM" != true ]]; then
         echo "Submitting array job: ${NODES} nodes × ${TRAININGS_PER_NODE} trainings on ${GPUS_PER_NODE} GPU(s) each (total: ${N_TRAININGS})..."
         TRAIN_JOB_ID=$(sbatch --parsable \
             --job-name="ml_train_array" \
-            --array="0-${ARRAY_MAX}" \
+            --array="0-${ARRAY_MAX}${MAX_JOBS:+%${MAX_JOBS}}" \
             --output="${SLURM_LOG_DIR}/slurm-%A_%a.out" \
             --gres="gpu:${GPUS_PER_NODE}" \
             "${SBATCH_RESOURCES[@]}" \
@@ -851,6 +873,7 @@ run_postproc() {
         # options used for the trainings
         local merge_args=(-i "$OUT_DIR" -k "$K_FOLDS")
         [[ "$RATIO" == true ]] && merge_args+=(--ratio)
+        [[ -n "$MERGE" ]] && merge_args+=(--merge "$MERGE")
         [[ "$SAVE_ROC" == true ]] && merge_args+=(--save-roc)
         [[ "$ALPHA" == true ]] && merge_args+=(--alpha "$ALPHA_NUM" --alpha-den "$ALPHA_DEN_VALUE")
         # the cache of this job (or the shared one), if there is one (otherwise
@@ -885,12 +908,15 @@ run_postproc() {
     echo "Running ONNX aggregation in ${best_models_dir}..."
     cd "$OUT_DIR" || { echo "Error: cannot cd to ${OUT_DIR}"; exit 1; }
 
-    local onnx_args=(-i best_models -o best_models)
+    # input variables, onnx_ratio, morphing_alpha(_den) and merge are read from
+    # the config; the options of this script override them
+    local onnx_args=(-i best_models -o best_models --config "$CONFIG_FILE")
     [[ "$RATIO" == true ]] && onnx_args+=(-ar)
-    # multiclass morphing with the ttbar subtraction (average of the ratios)
+    [[ -n "$MERGE" ]] && onnx_args+=(--merge "$MERGE")
+    # multiclass morphing with the ttbar ratios computed by ml_alpha
     [[ "$ALPHA" == true ]] && onnx_args+=(-ar -mc -al "$ALPHA_NUM" -ald "$ALPHA_DEN_VALUE")
 
-    ml_onnx "${onnx_args[@]}" --config "$CONFIG_FILE"
+    ml_onnx "${onnx_args[@]}" || { echo "Error: ml_onnx failed"; exit 1; }
 }
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
@@ -902,6 +928,7 @@ echo "  Nodes:      ${NODES}"
 echo "  GPUs/node:  ${GPUS_PER_NODE}"
 echo "  Mode:       ${MODE}"
 echo "  Ratio:      ${RATIO}"
+echo "  Merge:      ${MERGE:-from config}"
 [[ "$K_FOLDS" -ge 2 ]] && echo "  K-folds:    ${K_FOLDS}"
 [[ -n "${SLURM_ARRAY_TASK_ID:-}" ]] && echo "  Array task: ${SLURM_ARRAY_TASK_ID}"
 
