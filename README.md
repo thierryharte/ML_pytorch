@@ -522,13 +522,16 @@ The combined models are checked against the per-fold models with onnxruntime whe
 `jobs/run_training.sh` is a self-submitting script that handles any config, any number of trainings, and any number of parallel Slurm nodes. It self-submits to Slurm when called directly (no `sbatch` needed).
 
 ```bash
-./jobs/run_training.sh --config /full/path/config.yml --outdir /full/path/outdir [OPTIONS]
+./jobs/run_training.sh --config /full/path/config.yml [--outdir /full/path/outdir] [OPTIONS]
 
 Required:
   -c, --config FILE       Full path to YAML config file
-  -o, --outdir DIR        Full path to output directory
 
 Optional:
+  -o, --outdir DIR        Full path to output directory. Default, for a config
+                          configs/<type>/<path>.yml of the repository: out/kfold/<path> with
+                          --k-folds, otherwise out/bkg_reweighting/<path> (hh4b_bkg_reweighting)
+                          or out/sig_bkg_classifier/<path> (hh4b_sig_bkg_classifier)
   -n, --n-trainings INT   Total number of trainings (default: 1)
   -p, --nodes INT         Number of parallel Slurm nodes/array jobs (default: 1)
   -s, --init-seed INT     Starting random seed (default: 0)

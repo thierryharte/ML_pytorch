@@ -15,7 +15,13 @@
 #
 # Required:
 #   -c, --config FILE       Full path to YAML config file
-#   -o, --outdir DIR        Full path to output directory
+#   -o, --outdir DIR        Full path to output directory. Default, for a
+#                           config in <repo>/configs/<type>/<path>.yml:
+#                           <repo>/out/kfold/<path> with --k-folds, otherwise
+#                           <repo>/out/bkg_reweighting/<path> (type
+#                           hh4b_bkg_reweighting) or
+#                           <repo>/out/sig_bkg_classifier/<path>
+#                           (hh4b_sig_bkg_classifier)
 #
 # Optional:
 #   -n, --n-trainings INT   Total number of trainings (default: 1)
@@ -137,7 +143,11 @@ Usage: $0 --config /full/path/config.yml --outdir /full/path/outdir [OPTIONS] [-
 
 Required:
   -c, --config FILE       Full path to YAML config file
-  -o, --outdir DIR        Full path to output directory
+  -o, --outdir DIR        Full path to output directory. Default for a config
+                          in <repo>/configs/<type>/<path>.yml: <repo>/out/kfold/<path>
+                          with --k-folds, otherwise <repo>/out/bkg_reweighting/<path>
+                          (hh4b_bkg_reweighting) or <repo>/out/sig_bkg_classifier/<path>
+                          (hh4b_sig_bkg_classifier)
 
 Optional:
   -n, --n-trainings INT   Total number of trainings (default: 1)
@@ -310,8 +320,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ─── Validation ───────────────────────────────────────────────────────────────
-if [[ -z "$CONFIG_FILE" || -z "$OUT_DIR" ]]; then
-    echo "Error: --config and --outdir are required."
+if [[ -z "$CONFIG_FILE" ]]; then
+    echo "Error: --config is required."
     usage
 fi
 
@@ -321,6 +331,31 @@ if [[ ! -f "$CONFIG_FILE" ]]; then
 fi
 # absolute path: the post-processing runs ml_onnx from OUT_DIR
 CONFIG_FILE="$(realpath "$CONFIG_FILE")"
+
+# Default output directory, from the place of the config in the repository:
+# <repo>/configs/<type>/<path>.yml -> <repo>/out/<kfold|bkg_reweighting|
+# sig_bkg_classifier>/<path>
+if [[ -z "$OUT_DIR" ]]; then
+    if [[ "$CONFIG_FILE" =~ ^(.*)/configs/([^/]+)/(.+)\.ya?ml$ ]]; then
+        repo_dir="${BASH_REMATCH[1]}"
+        config_type="${BASH_REMATCH[2]}"
+        config_path="${BASH_REMATCH[3]}"
+        if [[ "$K_FOLDS" -ge 2 ]]; then
+            out_type=kfold
+        elif [[ "$config_type" == hh4b_bkg_reweighting ]]; then
+            out_type=bkg_reweighting
+        elif [[ "$config_type" == hh4b_sig_bkg_classifier ]]; then
+            out_type=sig_bkg_classifier
+        else
+            out_type="$config_type"
+        fi
+        OUT_DIR="${repo_dir}/out/${out_type}/${config_path}"
+        echo "No --outdir given, using ${OUT_DIR}"
+    else
+        echo "Error: --outdir is required for a config outside <repo>/configs/<type>/"
+        usage
+    fi
+fi
 
 if [[ -n "$MERGE" && "$MERGE" != mean && "$MERGE" != median ]]; then
     echo "Error: --merge must be mean or median, got ${MERGE}"

@@ -26,18 +26,18 @@ classes:
 run2: False
 oversample_split: True
 
-ML_model: DNN_multiclass_model
+ML_model: DNN_multiclass_model_larger
 
 data_format: parquet
 
 batch_size: 256
 epochs: 100
 
-learning_rate: 1e-3
+learning_rate: 1e-4
 learning_rate_schedule: e20_drop95
 
 early_stopping: True
-patience: 5
+patience: 10
 min_delta: 1e-5
 
 eval_param: "loss"
@@ -55,4 +55,4 @@ morphing_alpha: 0.10612614496381023
 # no ttbar subtraction in the denominator
 morphing_alpha_den: 0.0
 # mean or median of the per-training morphing weights
-merge: mean
+merge: median

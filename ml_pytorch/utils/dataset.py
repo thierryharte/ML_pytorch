@@ -190,10 +190,15 @@ def normalize_weights_per_dataset(weights_list, dataset_names):
     are normalized together.
     """
     sumw_per_dataset = get_sumw_per_dataset(weights_list, dataset_names)
+    data_datasets = {d for d in dataset_names if "DATA" in d}
+    sumw_data = sum(sumw_per_dataset[name] for name in data_datasets)
 
     normalized_weights_list = []
     for w, name in zip(weights_list, dataset_names):
-        sumw = sumw_per_dataset[name]
+        if "DATA" not in name:
+            sumw = sumw_per_dataset[name]
+        else:
+            sumw = sumw_data
         if sumw <= 0:
             raise ValueError(
                 f"Sum of weights of dataset {name} is {sumw}, cannot normalize it to 1"
