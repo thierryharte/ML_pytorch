@@ -93,7 +93,15 @@ def get_ratio_model_tensor_onnx(onnx_model, b):
     return r
 
 def get_multiclass_ratio_model_tensor_onnx(onnx_model, b, alpha, alpha_den):
-    """Build the QCD-morphing weight tensor for a 4-node multiclass model.
+    """Clipped weight of get_multiclass_weights_tensor_onnx (used by ml_onnx)."""
+    return get_multiclass_weights_tensor_onnx(onnx_model, b, alpha, alpha_den)[1]
+
+
+def get_multiclass_weights_tensor_onnx(onnx_model, b, alpha, alpha_den):
+    """Build the QCD-morphing weight tensors for a 4-node multiclass model:
+    returns ``(w, w_clipped)``, computed from the same outputs of the model
+    and with the same denominator, which differ only in the clipping of the
+    numerator (see below).
 
     Output-node convention (class_idx order, i.e. sorted by ``lbl``)::
 
@@ -105,7 +113,19 @@ def get_multiclass_ratio_model_tensor_onnx(onnx_model, b, alpha, alpha_den):
     The weight reweights data in the denominator region so that it reproduces
     the QCD shape of the numerator region::
 
-        w(x) = relu(r_0 - alpha * r_2) / (relu(r_1 - alpha_den * r_3) + eps)
+        w(x) = (r_0 - alpha * r_2) / (relu(r_1 - alpha_den * r_3) + eps)
+
+    ``w`` (the default weight) keeps the sign of the numerator, so it is
+    negative where the subtraction of the ttbar overshoots: the negative
+    weights keep the ttbar subtraction unbiased. ``w_clipped`` has the
+    numerator clipped to be >= 0 (as the weight was before), so ``w_clipped
+    >= 0``::
+
+        w_clipped(x) = relu(r_0 - alpha * r_2) / (relu(r_1 - alpha_den * r_3) + eps)
+
+    The two weights are equal where ``r_0 - alpha * r_2 >= 0`` and for
+    ``alpha = 0``. The denominator is the same for both (with ``alpha_den !=
+    0`` it keeps its relu).
 
     ``alpha = N_ttbar / N_data`` in the numerator region and ``alpha_den =
     N_ttbar / N_data`` in the denominator region. They are needed because
@@ -164,13 +184,15 @@ def get_multiclass_ratio_model_tensor_onnx(onnx_model, b, alpha, alpha_den):
     r_3 = _node(3)  # ttbar, denominator region
 
     if alpha:
-        # relu guards against the subtraction overshooting where the classifier
-        # thinks ttbar dominates the data shape (would give a negative weight)
-        numerator = op.relu(
-            op.sub(r_0, op.mul(op.const(float(alpha), dtype="float32"), r_2))
-        )
+        subtracted = op.sub(r_0, op.mul(op.const(float(alpha), dtype="float32"), r_2))
+        # the default weight keeps the sign where the subtraction overshoots
+        # (the classifier thinks ttbar dominates the data shape); the clipped
+        # weight guards against it with a relu
+        numerator = subtracted
+        numerator_clipped = op.relu(subtracted)
     else:
         numerator = r_0
+        numerator_clipped = r_0
     if alpha_den:
         denominator = op.relu(
             op.sub(r_1, op.mul(op.const(float(alpha_den), dtype="float32"), r_3))
@@ -180,11 +202,12 @@ def get_multiclass_ratio_model_tensor_onnx(onnx_model, b, alpha, alpha_den):
     # floor the denominator so a relu that clamps to 0 cannot produce inf/nan
     denominator = op.add(denominator, op.const(float(RATIO_DEN_EPS), dtype="float32"))
     r = op.div(numerator, denominator)
+    r_clipped = op.div(numerator_clipped, denominator)
     print(
         f"{r_0.type = !s}, {r_1.type = !s}, {r_2.type = !s}, {r_3.type = !s}, "
-        f"{r.type = !s}"
+        f"{r.type = !s}, {r_clipped.type = !s}"
     )
-    return r
+    return r, r_clipped
 
 
 def combine_tensors(tensors, merge="mean"):
@@ -239,11 +262,13 @@ def ratio_of_outputs_numpy(out):
     return out[:, 1] / out[:, 0]
 
 
-def multiclass_weight_numpy(out, alpha, alpha_den):
-    """numpy reference of get_multiclass_ratio_model_tensor_onnx."""
+def multiclass_weight_numpy(out, alpha, alpha_den, clip=True):
+    """numpy reference of get_multiclass_weights_tensor_onnx: the clipped
+    weight (as get_multiclass_ratio_model_tensor_onnx) with ``clip``, else the
+    default weight, whose numerator keeps its sign."""
     num = out[:, 0] - alpha * out[:, 2] if alpha else out[:, 0]
     den = out[:, 1] - alpha_den * out[:, 3] if alpha_den else out[:, 1]
-    if alpha:
+    if alpha and clip:
         num = np.maximum(num, 0)
     if alpha_den:
         den = np.maximum(den, 0)
@@ -286,6 +311,8 @@ def build_kfold_models(
         (see get_ratio_model_tensor_onnx), for reweighting
       - ``all_folds_ratio`` (ratio=True): the ratio of every fold (outputs
         ``w_fold_<k>``)
+      - ``median_ratio`` (ratio=True): per-event median over the folds of
+        the ratio of the outputs of each fold (output ``med_w``)
       - ``event`` (event_split=True): inputs ``args_0`` and ``event`` (int64
         event number); every event is evaluated with the model of the fold
         ``event % k_folds``, i.e. the model that was not trained on it
@@ -312,6 +339,7 @@ def build_kfold_models(
         models["all_folds_ratio"] = build(
             {"args_0": b}, {f"w_fold_{k}": r for k, r in enumerate(ratios)}
         )
+        models["median_ratio"] = build({"args_0": b}, {"med_w": _median(ratios)})
     if event_split:
         event = argument(Tensor(np.int64, ("N",)))
         models["event"] = build(
@@ -333,39 +361,81 @@ def _sum(tensors):
     return s
 
 
+def _median(tensors):
+    """Per-event median over the list of (N,) tensors (one per fold), as
+    ``np.median(..., axis=0)``: the middle value for an odd number of tensors,
+    the mean of the two middle values for an even number. ONNX has no median
+    op, so the values are stacked to (N, K) and the K // 2 + 1 largest are
+    taken with TopK (sorted in descending order)."""
+    n = len(tensors)
+    stacked = op.concat(
+        [op.unsqueeze(t, axes=op.const([1])) for t in tensors], axis=1
+    )
+    top, _ = op.top_k(
+        stacked, op.const(np.array([n // 2 + 1], dtype=np.int64)), axis=1, largest=1, sorted=1
+    )
+
+    def _pick(i):
+        return op.gather(top, op.const(np.array(i, dtype=np.int64)), axis=1)
+
+    if n % 2:
+        return _pick(n // 2)
+    return op.div(
+        op.add(_pick(n // 2 - 1), _pick(n // 2)), op.const(np.float32(2.0))
+    )
+
+
 def build_multiclass_morphing_models(
     onnx_models, n_features, alpha, alpha_den, event_split=False, merge="mean"
 ):
     """Build the QCD-morphing weight models of the 4-node multiclass k-fold
     models ``onnx_models`` (ordered by fold), with the ttbar subtraction of
-    get_multiclass_ratio_model_tensor_onnx.
+    get_multiclass_weights_tensor_onnx.
 
-    Returns a dict {name: onnx model} with:
+    Returns a dict {name: onnx model} with, for the default weight (the
+    numerator keeps its sign, so the weight can be negative):
       - ``average_morphing``: as ml_onnx, the weight of every fold is computed
-        first (each with its own relu and division) and the weights are then
-        combined with their mean or median (``merge``) (input ``args_0``,
-        output ``avg_w``)
+        first (each with its own division) and the weights are then combined
+        with their mean or median (``merge``) (input ``args_0``, output
+        ``avg_w``)
+      - ``median_morphing``: per-event median over the folds of the weight of
+        each fold, whatever ``merge`` is (output ``med_w``)
       - ``all_folds_morphing``: the weight of every fold (outputs
         ``w_fold_<k>``)
       - ``event_morphing`` (event_split=True): inputs ``args_0`` and
         ``event``, the weight of the fold ``event % k_folds`` (output ``w``)
+    and the same models for the clipped weight, whose numerator is clipped to
+    be >= 0, relu(r_0 - alpha * r_2) / (relu(r_1 - alpha_den * r_3) + eps),
+    with the keys and the output names suffixed with ``_clipped``:
+    ``average_morphing_clipped`` (``avg_w_clipped``),
+    ``median_morphing_clipped`` (``med_w_clipped``),
+    ``all_folds_morphing_clipped`` (``w_clipped_fold_<k>``) and
+    ``event_morphing_clipped`` (``w_clipped``).
     """
     k_folds = len(onnx_models)
     b = argument(Tensor(np.float32, ("N", n_features)))
-    ratios = [
-        get_multiclass_ratio_model_tensor_onnx(m, b, alpha, alpha_den)
+    weights = [
+        get_multiclass_weights_tensor_onnx(m, b, alpha, alpha_den)
         for m in onnx_models
     ]
-    models = {
-        "average_morphing": build({"args_0": b}, {"avg_w": combine_tensors(ratios, merge)}),
-        "all_folds_morphing": build(
-            {"args_0": b}, {f"w_fold_{k}": r for k, r in enumerate(ratios)}
-        ),
-    }
-    if event_split:
-        event = argument(Tensor(np.int64, ("N",)))
-        models["event_morphing"] = build(
-            {"args_0": b, "event": event},
-            {"w": _select_per_fold(ratios, event, k_folds)},
+    event = argument(Tensor(np.int64, ("N",))) if event_split else None
+    models = {}
+    for suffix, i in [("", 0), ("_clipped", 1)]:
+        ratios = [w[i] for w in weights]
+        # the weight of every fold first, then the mean / median over the folds
+        models[f"average_morphing{suffix}"] = build(
+            {"args_0": b}, {f"avg_w{suffix}": combine_tensors(ratios, merge)}
         )
+        models[f"median_morphing{suffix}"] = build(
+            {"args_0": b}, {f"med_w{suffix}": _median(ratios)}
+        )
+        models[f"all_folds_morphing{suffix}"] = build(
+            {"args_0": b},
+            {f"w{suffix}_fold_{k}": r for k, r in enumerate(ratios)},
+        )
+        if event_split:
+            models[f"event_morphing{suffix}"] = build(
+                {"args_0": b, "event": event},
+                {f"w{suffix}": _select_per_fold(ratios, event, k_folds)},
+            )
     return models

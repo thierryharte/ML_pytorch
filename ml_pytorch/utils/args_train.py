@@ -251,8 +251,8 @@ parser.add_argument(
 parser.add_argument(
     "--kfold-onnx",
     default=None,
-    choices=["average", "event"],
-    help="K-fold: final ONNX model, average over the folds or model of the fold event %% k_folds",
+    choices=["average", "event", "median"],
+    help="K-fold: final ONNX model, average over the folds, model of the fold event %% k_folds, or median over the folds of the weight (needs --onnx-ratio or morphing_alpha)",
     type=str,
 )
 parser.add_argument(
@@ -267,6 +267,15 @@ parser.add_argument(
     choices=["mean", "median"],
     help="How the models (folds, or trainings in ml_onnx) are combined: mean or median of their outputs/weights",
     type=str,
+)
+
+parser.add_argument(
+    "--optuna",
+    dest="optuna_trials",
+    default=None,
+    help="BDT only: number of Optuna trials of the hyperparameter search before the final training "
+    "(the optuna block of the config sets the search space and the other options)",
+    type=int,
 )
 
 # parser.print_help()

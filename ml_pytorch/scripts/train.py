@@ -22,16 +22,19 @@ from ml_pytorch.utils.dataset import (
     load_data,
     loaders_to_device,
 )
+from ml_pytorch.utils.bdt_tools import check_bdt_cfg, is_bdt_model, run_bdt_training
 from ml_pytorch.utils.early_stopper import EarlyStopper
 from ml_pytorch.utils.lumitext import get_lumitext
 from ml_pytorch.utils.setup_logger import setup_logger
 from ml_pytorch.utils.tools import (
     eval_model,
     add_training_state,
+    copy_input_variables_file,
     export_onnx,
     kfold_weights_seed,
     resolve_input_variables,
     get_model_parameters_number,
+    prune_checkpoints,
     save_pytorch_model,
     set_rng_state,
     set_seed,
@@ -99,6 +102,7 @@ def run_all_folds(cfg, main_dir):
     make_output_dir(main_dir, cfg.overwrite)
     setup_logger(f"{main_dir}/logger_kfold.log", cfg.verbosity)
     os.system(f"cp {args.config} {main_dir}")
+    copy_input_variables_file(cfg, main_dir)
     # the events are loaded only once, in the k-fold cache, which by default
     # is a temporary directory (not to fill the output disk), removed at the
     # end; only the record of the split is kept in the output directory
@@ -182,6 +186,10 @@ def main():
     for key, val in args.__dict__.items():
         if val is not None:
             cfg[key] = val
+
+    # BDT (XGBoost) instead of a torch model: one model per training
+    if is_bdt_model(cfg.ML_model):
+        check_bdt_cfg(cfg)
 
     if cfg.histos or cfg.roc:
         from ml_pytorch.scripts.sig_bkg_eval import (
@@ -280,9 +288,10 @@ def main():
     logger.info(f"Output directory: {main_dir}")
 
     if not cfg.eval_model and not cfg.load_model:
-        logger.info("Copying ML model and config to output directory")
+        logger.info("Copying ML model, config and input variables to output directory")
         os.system(f"cp {ML_model_path} {saved_ML_model_path}")
         os.system(f"cp {args.config} {main_dir}")
+        copy_input_variables_file(cfg, main_dir)
         # dump cfg in yml file
         cfg_out_file_name = f"{main_dir}/config_parameters.yml"
         OmegaConf.save(cfg, cfg_out_file_name)
@@ -385,6 +394,23 @@ def main():
             class_info=class_info,
         )
         logger.info(f"Input variable distributions saved in {input_plots_dir}")
+
+    if getattr(ML_model, "IS_BDT", False):
+        # the BDT is trained, evaluated and saved by bdt_tools: same data,
+        # weights, log format and evaluation plots as the DNN, no torch loop
+        run_bdt_training(
+            cfg,
+            ML_model,
+            (training_loader, val_loader, test_loader),
+            num_classes,
+            class_info,
+            input_variables,
+            main_dir,
+            lumitext,
+            comet_logger,
+            args.save_numpy,
+        )
+        return
 
     if cfg.gpus is not None and cfg.gpus != "cpu":
         gpus = [int(i) for i in cfg.gpus.split(",")]
@@ -644,6 +670,8 @@ def main():
                 add_training_state(
                     best_model_name, early_stopper, best_vloss, best_vaccuracy, best_epoch
                 )
+                # keep only the most recent best-epoch checkpoints
+                prune_checkpoints(main_dir, cfg.n_best_checkpoints)
             if epoch == n_epochs - 1:
                 stop_training = True
 
@@ -664,6 +692,8 @@ def main():
         add_training_state(
             last_model_name, early_stopper, best_vloss, best_vaccuracy, best_epoch
         )
+        # keep the last epoch and the most recent best-epoch checkpoints
+        prune_checkpoints(main_dir, cfg.n_best_checkpoints, keep_names=[last_model_name])
         model.to("cpu")
 
         model_dir = f"{main_dir}/state_dict/"

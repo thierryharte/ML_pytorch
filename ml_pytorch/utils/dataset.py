@@ -183,11 +183,28 @@ def log_sumw_per_dataset(weights_list, dataset_names, step):
         logger.info(f"sum of weights of dataset {name} {step}: {sumw}")
 
 
+def clip_negative_weights(weights, name):
+    """Set the negative event weights to 0, logging how many there are and
+    their sum. Done at loading, before any normalisation, so that the
+    normalisations and the class balancing use the same weights as the loss."""
+    weights = np.asarray(weights)
+    negative = weights < 0
+    n_neg = int(negative.sum())
+    if n_neg:
+        logger.info(
+            f"Dataset {name}: setting {n_neg} negative weights of {len(weights)} "
+            f"to 0 (sum of the negative weights {weights[negative].sum():.6g}, "
+            f"of all the weights {weights.sum():.6g})"
+        )
+    return np.where(negative, 0.0, weights).astype(weights.dtype, copy=False)
+
+
 def normalize_weights_per_dataset(weights_list, dataset_names):
     """
     Normalize the weights of each dataset so that sum(w) = 1 for each of them.
     Entries of weights_list belonging to the same dataset (e.g. multiple regions)
-    are normalized together.
+    are normalized together. All the datasets with "DATA" in their name are
+    normalized together, so that their total sum of weights is 1.
     """
     sumw_per_dataset = get_sumw_per_dataset(weights_list, dataset_names)
     data_datasets = {d for d in dataset_names if "DATA" in d}
@@ -303,6 +320,9 @@ def get_variables(
     normalize_per_dataset=False,
     event_column=None,
     k_folds=0,
+    event_parity=None,
+    event_parity_column="events_event",
+    clip_negative=True,
 ):
     """Load the input features and weights for a single class.
 
@@ -311,7 +331,17 @@ def get_variables(
 
     If ``event_column`` is given, the k-fold index ``event % k_folds`` of each
     event is computed from that column, otherwise it is set to -1.
+
+    If ``event_parity`` is "even" or "odd", only the events with that parity of
+    the ``event_parity_column`` column are kept (parquet only).
+
+    With ``clip_negative`` the negative event weights are set to 0 right after
+    loading, before the normalisation of the weights.
     """
+    if event_parity not in (None, "even", "odd"):
+        raise ValueError(f"event_parity must be even, odd or null, got {event_parity}")
+    if event_parity is not None and data_format != "parquet":
+        raise ValueError("event_parity is only supported with data_format parquet")
     if data_format == "root":
         raise ValueError("Not updated for root format!")
         for i, file_name in enumerate(files):
@@ -410,10 +440,27 @@ def get_variables(
                     + list(count_fields.values())
                     + ["weight"]
                     + ([event_column] if event_column is not None else [])
+                    + ([event_parity_column] if event_parity is not None else [])
                 )
             )
+            if event_parity is not None and event_parity_column not in dataset.schema.names:
+                raise ValueError(
+                    f"Column {event_parity_column} (event_parity_column) needed for "
+                    f"event_parity not found in the parquet files of {file_name}"
+                )
             table = dataset.to_table(columns=columns, use_threads=True)
             jagged_variables_array = ak.from_arrow(table)
+            # keep only the even or odd events, before anything is derived from
+            # the columns, so that the inputs and the weights stay aligned
+            if event_parity is not None:
+                events = np.asarray(
+                    ak.to_numpy(jagged_variables_array[event_parity_column])
+                ).astype(np.int64)
+                keep = events % 2 == (0 if event_parity == "even" else 1)
+                logger.info(
+                    f"Keeping the {event_parity} events: {int(keep.sum())} of {len(keep)}"
+                )
+                jagged_variables_array = jagged_variables_array[keep]
             variables_array = jagged_variables_array[
                 [x for x in vars if x not in missing_counts]
             ]
@@ -455,6 +502,10 @@ def get_variables(
                 if matching_dataset in file["sum_genweights"]
                 else 1
             )
+            if clip_negative:
+                variables_array["weights"] = clip_negative_weights(
+                    ak.to_numpy(variables_array["weights"]), matching_dataset
+                )
 
             # add the kl value
             variables_array["kl"] = np.full(len(variables_array), kl_val)
@@ -687,6 +738,10 @@ def get_variables(
         for key in keys:
             concat[key] = np.concatenate([var[key].value for var in vars_array], axis=0)
         vars_array = concat
+        if clip_negative:
+            weights = [
+                clip_negative_weights(w, name) for w, name in zip(weights, dataset_names)
+            ]
         if normalize_per_dataset:
             log_sumw_per_dataset(
                 weights,
@@ -1007,6 +1062,9 @@ def load_data(cfg, seed):
             cfg.normalize_weights_per_dataset,
             event_column,
             k_folds,
+            cfg.get("event_parity", None),
+            cfg.get("event_parity_column", "events_event"),
+            bool(cfg.get("clip_negative_weights", True)),
         )
         if X_per_class and X_class[0].shape[0] != X_per_class[0][0].shape[0]:
             raise ValueError(
@@ -1250,10 +1308,12 @@ def make_loaders(
     val_loader = None
     test_loader = None
 
+    # with shuffle the RandomSampler draws the permutation of every epoch from
+    # the global torch generator, seeded with cfg.seed (set_seed)
     training_loader = torch.utils.data.DataLoader(
         train_dataset,
         batch_size=batch_size,
-        shuffle=False,
+        shuffle=cfg.shuffle_train,
         num_workers=cfg.num_workers,
         drop_last=True,
         pin_memory=cfg.pin_memory,
@@ -1324,8 +1384,10 @@ def check_kfold_cfg(cfg, need_fold=True):
 
 
 def check_kfold_onnx_cfg(cfg):
-    if cfg.kfold_onnx not in ["average", "event"]:
-        raise ValueError(f"kfold_onnx must be average or event, got {cfg.kfold_onnx}")
+    if cfg.kfold_onnx not in ["average", "event", "median"]:
+        raise ValueError(
+            f"kfold_onnx must be average, event or median, got {cfg.kfold_onnx}"
+        )
     if cfg.kfold_onnx == "event" and cfg.kfold_split != "event":
         raise ValueError(
             "kfold_onnx: event (the model chosen by event number) needs "
@@ -1544,7 +1606,9 @@ def make_kfold_loaders(cfg, arrays, meta, seed):
     # they are never oversampled
     test_sources = [arrays["fts"], arrays["lbl"], arrays["clsw_bal"], arrays["k"]]
 
-    training_loader = IndexedBatchLoader(sources, train_idx, batch_size, drop_last=True)
+    training_loader = IndexedBatchLoader(
+        sources, train_idx, batch_size, drop_last=True, shuffle=cfg.shuffle_train
+    )
     logger.info("Training loader size: %d", len(training_loader))
     val_loader = None
     if not cfg.eval_model:
@@ -1611,6 +1675,9 @@ KFOLD_CACHE_KEYS = [
     "kfold_split",
     "kfold_event_column",
     "pad_value",
+    "event_parity",
+    "event_parity_column",
+    "clip_negative_weights",
 ]
 
 
@@ -1774,14 +1841,17 @@ class IndexedBatchLoader:
     Used by the k-fold training, where the events of a fold are a subset (with
     repetitions when oversampling) of all the events: the events are not
     copied, only gathered batch by batch. The next batch is prepared in a
-    background thread while the current one is used.
+    background thread while the current one is used. With ``shuffle`` the
+    order of the events is permuted at every epoch with the global torch
+    generator (seeded with the seed of the training).
     """
 
-    def __init__(self, sources, indices, batch_size, drop_last=True):
+    def __init__(self, sources, indices, batch_size, drop_last=True, shuffle=False):
         self.sources = sources
         self.indices = np.asarray(indices, dtype=np.int64)
         self.batch_size = batch_size
         self.drop_last = drop_last
+        self.shuffle = shuffle
         self.num_events = len(self.indices)
 
     def __len__(self):
@@ -1812,18 +1882,23 @@ class IndexedBatchLoader:
         """The events of the loader as a TensorDataset (copied in memory)."""
         return torch.utils.data.TensorDataset(*self.gather())
 
-    def _batches(self):
+    def _batches(self, indices):
         for i in range(len(self)):
             start = i * self.batch_size
-            yield self._take(self.indices[start : start + self.batch_size])
+            yield self._take(indices[start : start + self.batch_size])
 
     def __iter__(self):
+        indices = self.indices
+        if self.shuffle:
+            # drawn here (main thread) so that the generator state does not
+            # depend on the background thread
+            indices = indices[torch.randperm(self.num_events).numpy()]
         batches = queue.Queue(maxsize=2)
         done = object()
 
         def produce():
             try:
-                for batch in self._batches():
+                for batch in self._batches(indices):
                     batches.put(batch)
             except BaseException as e:
                 batches.put(e)
@@ -1852,14 +1927,17 @@ class DeviceBatchLoader:
     slices of the tensors in RAM, copied to the GPU in the training loop: this
     avoids the per-event indexing and collation of the DataLoader, which
     dominate with large batches. The batches have the same order and the same
-    drop_last behaviour as the DataLoader with shuffle=False.
+    drop_last behaviour as the DataLoader with shuffle=False. With ``shuffle``
+    the events are permuted at every epoch with the global torch generator
+    (seeded with the seed of the training).
     """
 
-    def __init__(self, dataset, batch_size, device, drop_last=True):
+    def __init__(self, dataset, batch_size, device, drop_last=True, shuffle=False):
         # the dataset itself is not kept, so that the original tensors (e.g.
         # of a Subset, which are copied here) can be freed
         self.batch_size = batch_size
         self.drop_last = drop_last
+        self.shuffle = shuffle
         self.tensors = [t.to(device) for t in _dataset_tensors(dataset)]
         self.num_events = self.tensors[0].shape[0]
 
@@ -1869,9 +1947,23 @@ class DeviceBatchLoader:
         return math.ceil(self.num_events / self.batch_size)
 
     def __iter__(self):
+        perm = None
+        if self.shuffle:
+            perm = torch.randperm(self.num_events).to(self.tensors[0].device)
         for i in range(len(self)):
             start = i * self.batch_size
-            yield tuple(t[start : start + self.batch_size] for t in self.tensors)
+            if perm is None:
+                yield tuple(t[start : start + self.batch_size] for t in self.tensors)
+            else:
+                idx = perm[start : start + self.batch_size]
+                yield tuple(t[idx] for t in self.tensors)
+
+
+def _loader_shuffle(loader):
+    """Whether the loader reshuffles the events at every epoch."""
+    if isinstance(loader, torch.utils.data.DataLoader):
+        return isinstance(loader.sampler, torch.utils.data.RandomSampler)
+    return getattr(loader, "shuffle", False)
 
 
 def loaders_to_device(loaders, device, max_memory_fraction=0.5):
@@ -1919,6 +2011,7 @@ def loaders_to_device(loaders, device, max_memory_fraction=0.5):
             loader.batch_size,
             device,
             drop_last=loader.drop_last,
+            shuffle=_loader_shuffle(loader),
         )
         # keep the rows of the test events of the k-fold training
         for attr in ["event_rows", "n_events_total"]:

@@ -79,6 +79,12 @@ data_format: coffea
 #            skipped)
 novars: False
 
+# Use only half of the events (parquet only): "even" or "odd" keeps the events
+# with that parity of the event_parity_column column, before the train /
+# validation / test split and the weight normalisation. null uses all events.
+event_parity: null
+event_parity_column: events_event
+
 # ---------------------------------------------------------------------------
 # Train / validation / test split
 # ---------------------------------------------------------------------------
@@ -127,27 +133,41 @@ onnx_ratio: False
 # recorded in <output_dir>/kfold/kfold_summary.yml (final_onnx). The models
 # are saved as <output_dir>/kfold_onnx/kfold_<type>_<combination>.onnx, with
 # <type> classifier, morphing_ratio (onnx_ratio) or
-# morphing_ttbar_subtracted (morphing_alpha), and <combination> average,
-# all_folds (the outputs of every fold, not averaged) or event_fold; the
-# final model is kfold_<type>_average.onnx or kfold_<type>_event_fold.onnx:
-#   average: average over the folds of the outputs (of their ratio with
-#            onnx_ratio: True). For events not used in the training, e.g. the
+# morphing_ttbar_subtracted (morphing_alpha; the numerator is not clipped, so
+# the weight can be negative) with its morphing_ttbar_subtracted_clipped (the
+# numerator clipped to be >= 0; recorded as final_onnx_clipped), and
+# <combination> average, median, all_folds (the outputs of every fold, not
+# averaged) or event_fold; the final model is kfold_<type>_average.onnx,
+# kfold_<type>_median.onnx or kfold_<type>_event_fold.onnx:
+#   average: mean or median (merge) over the folds of the outputs (of their
+#            ratio with onnx_ratio: True). For events not used in the training, e.g. the
 #            background reweighting applied in a separate region.
 #   event  : the model of the fold event % k_folds, i.e. the one not trained
 #            on the event (second input: int64 event number). For events used
 #            in the training, e.g. the sig/bkg or ggF/VBF classifiers. Events
 #            never seen in the training can be evaluated with any fold.
 #            Needs kfold_split: event.
+#   median : for each event, the median over the folds of the weight of each
+#            fold (the ratio of the outputs with onnx_ratio: True, or the
+#            morphing weight with morphing_alpha). The scores, numerators and
+#            denominators are not touched. It is robust to one fold with an
+#            outlying weight; with 2 folds it is the same as the average.
+#            Needs onnx_ratio or morphing_alpha. Its models are always saved
+#            next to the average ones when a weight is defined.
 kfold_onnx: average
 # 4-node multiclass morphing (classes data num., data den., ttbar num., ttbar
 # den., see the README), for the k-fold merge and for ml_onnx: ttbar ratio
 # alpha = N_ttbar / N_data of the numerator region (morphing_alpha) and of the
 # denominator region (morphing_alpha_den), computed by ml_alpha. If
 # morphing_alpha is set, the final ONNX model is the morphing weight
-#   w = relu(r_0 - alpha * r_2) / relu(r_1 - alpha_den * r_3)
-# computed for every model (training or fold) and then combined with merge
-# (or of the fold of the event with kfold_onnx: event). morphing_alpha 0.0
-# gives the morphing without ttbar subtraction, morphing_alpha_den 0.0
+#   w = (r_0 - alpha * r_2) / relu(r_1 - alpha_den * r_3)
+# (the numerator is not clipped: w is negative where the ttbar subtraction
+# overshoots; the k-fold merge saves also the clipped weight, with
+# relu(r_0 - alpha * r_2), as kfold_morphing_ttbar_subtracted_clipped_*; ml_onnx
+# still uses the clipped weight) computed for every model (training or fold)
+# and then combined with merge (or of the fold of the event with kfold_onnx:
+# event, or the median over the folds with kfold_onnx: median). morphing_alpha
+# 0.0 gives the morphing without ttbar subtraction, morphing_alpha_den 0.0
 # switches off the ttbar subtraction in the denominator. jobs/run_training.sh
 # --alpha computes them with ml_alpha instead and overrides these values.
 morphing_alpha: null
@@ -195,6 +215,13 @@ kfold_prepare: False
 # while the class balancing still makes the total sum of weights of signal
 # and background equal.
 normalize_weights_per_dataset: False
+
+# If True (default), the negative event weights are set to 0 when the events
+# are loaded, before the normalisations above and the class balancing, so that
+# these use the same weights as the loss (which ignores negative weights). With
+# False the negative weights are kept: the normalisations use the signed sums,
+# while the loss still clamps them to 0.
+clip_negative_weights: True
 
 # Class balancing via resampling. Only one of them can be True. When any of
 # them is used, the class weights above are set to 1. The number of events,
@@ -264,6 +291,12 @@ learning_rate: 1e-2
 #                  e10_drop5  -> 10 epochs, factor 0.5
 #                  e10_drop05 -> 10 epochs, factor 0.05
 #                  e0_drop99  -> factor 0.99 from the first epoch
+#   wX_cosineYY: linear warm-up from learning_rate/X to learning_rate in the
+#                first X epochs, then cosine decay down to learning_rate * 0.YY
+#                at the last epoch (epochs - 1); wX_cosine decays down to 0.
+#                Suited to long trainings (with a patience large enough not to
+#                stop the training while the learning rate is still high):
+#                  w5_cosine01 -> 5 warm-up epochs, down to 0.01 * learning_rate
 learning_rate_schedule: linear
 
 # Stop the training if the validation metric (eval_param) does not improve
@@ -276,6 +309,11 @@ min_delta: 1e-5
 # loss (validation loss) or acc (validation accuracy).
 eval_param: "loss"
 
+# Number of best-epoch checkpoints (state_dict/model_<epoch>_state_dict.pt)
+# kept on disk: when a new best epoch is saved, the oldest ones are removed.
+# The checkpoint of the last epoch is always kept. 0 keeps all of them.
+n_best_checkpoints: 5
+
 # ---------------------------------------------------------------------------
 # Resources
 # ---------------------------------------------------------------------------
@@ -284,6 +322,12 @@ eval_param: "loss"
 num_workers: 4
 # Use pinned memory in the DataLoaders (faster transfer to GPU).
 pin_memory: False
+# Reshuffle the order of the training events at every epoch (also with
+# data_on_gpu and in the k-fold training). The permutations are drawn from the
+# torch random number generator seeded with `seed`, so trainings with the same
+# seed see the same batches (also when resumed). The validation and test
+# loaders are never shuffled.
+shuffle_train: False
 # Comma-separated list of GPU indices to use (e.g. '0' or '0,1'; more than one
 # GPU uses DataParallel), or 'cpu' to run on CPU. For the small models used
 # here DataParallel is usually slower than a single GPU: to use several GPUs
@@ -389,3 +433,17 @@ overwrite: False
 
 # Logging verbosity: debug, info or warning.
 verbosity: info
+
+# ---------------------------------------------------------------------------
+# BDT (XGBoost): ML_model: XGB_multiclass_model (see models/XGB_multiclass_model.py)
+# ---------------------------------------------------------------------------
+# Hyperparameters of the BDT, any XGBClassifier argument (e.g. max_depth,
+# min_child_weight, subsample, colsample_bytree, reg_lambda, reg_alpha, gamma,
+# max_bin, n_jobs); they override the defaults of the model file. The common
+# options epochs (maximum number of rounds), learning_rate, patience, min_delta,
+# eval_param, early_stopping, seed and gpus (cpu or the GPU number) are used too.
+bdt_params: {}
+# Optuna search of the BDT hyperparameters before the final training, see
+# utils/bdt_optuna.py for the options (n_trials, timeout, seed, n_startup_trials,
+# pruner, storage, search_space). null: no search. ml_train --optuna N runs N trials.
+optuna: null
