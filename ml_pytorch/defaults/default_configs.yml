@@ -118,7 +118,7 @@ fold: null
 #           number as second input does this automatically.
 kfold_split: random
 # Column with the event number, used with kfold_split: event.
-kfold_event_column: event
+kfold_event_column: events_event
 # Build also the ONNX models of the average of the ratio of the outputs of
 # the folds (p / (1 - p) for 1 output node, p1 / p0 for 2), used for the
 # background reweighting.
